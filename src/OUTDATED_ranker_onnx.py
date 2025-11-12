@@ -16,6 +16,11 @@ except Exception:
     AutoTokenizer = None
     AutoModelForMaskedLM = None
 
+# Pre-compile regex patterns for rule confidence (avoid re-compilation overhead)
+EMAIL_VALIDATION_PATTERN = re.compile(r'\b[\w\.-]+@[\w\.-]+\.(com|org|net|co|in)\b', re.IGNORECASE)
+CURRENCY_VALIDATION_PATTERN = re.compile(r'₹\s*[0-9,]+')
+PUNCTUATION_SET = frozenset('.?!')
+
 class PseudoLikelihoodRanker:
     def __init__(self, model_name: str = "distilbert-base-uncased", onnx_path: str = None, device: str = "cpu", max_length: int = 64):
         self.max_length = max_length
@@ -36,6 +41,11 @@ class PseudoLikelihoodRanker:
         sess_options = ort.SessionOptions()
         sess_options.intra_op_num_threads = 1
         sess_options.inter_op_num_threads = 1
+        # HIGH IMPACT #5: Tune ONNX session for performance
+        sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        sess_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        sess_options.enable_cpu_mem_arena = True
+        sess_options.enable_mem_pattern = True
         self.onnx = ort.InferenceSession(onnx_path, sess_options=sess_options, providers=['CPUExecutionProvider'])
 
     def _init_torch(self):
@@ -56,6 +66,40 @@ class PseudoLikelihoodRanker:
         batch_attn = np.repeat(attn, len(positions), axis=0)
         return batch, batch_attn, np.array(positions, dtype=np.int64)
 
+    def has_valid_email_or_number(self, text: str) -> bool:
+        """Quick check if text has well-formed email or properly formatted number"""
+        # Use pre-compiled patterns for speed
+        if EMAIL_VALIDATION_PATTERN.search(text):
+            return True
+        if CURRENCY_VALIDATION_PATTERN.search(text):
+            return True
+        return False
+    
+    def compute_rule_confidence(self, text: str) -> float:
+        """
+        Compute rule-based confidence score (0.0 to 1.0)
+        Fast heuristics for well-formed outputs - OPTIMIZED with pre-compiled patterns
+        """
+        score = 0.0
+        
+        # Email validation (0.3 points) - use pre-compiled pattern
+        if EMAIL_VALIDATION_PATTERN.search(text):
+            score += 0.3
+        
+        # Currency validation (0.3 points) - use pre-compiled pattern
+        if CURRENCY_VALIDATION_PATTERN.search(text):
+            score += 0.3
+        
+        # Capitalization (0.2 points) - direct check
+        if text and text[0].isupper():
+            score += 0.2
+        
+        # Punctuation (0.2 points) - use set membership (O(1))
+        if text and text[-1] in PUNCTUATION_SET:
+            score += 0.2
+        
+        return score
+
     def _score_with_onnx(self, text: str) -> float:
         # Tokenize to NumPy for ORT
         toks = self.tokenizer(
@@ -71,7 +115,7 @@ class PseudoLikelihoodRanker:
         # Use attention mask to get real length L
         L = int(attn[0].sum())
         # Typically for HF models: position 0 = [CLS] or [BOS], position L-1 = [SEP] or [EOS]
-        positions = list(range(1, L - 1))
+        positions = list(range(1, min(L - 1, self.max_length - 2)))  # Cap positions for speed
 
         mask_id = self.tokenizer.mask_token_id
         seq = input_ids[0]                      # (L,)
@@ -146,39 +190,37 @@ class PseudoLikelihoodRanker:
     def score(self, sentences: List[str]) -> List[float]:
         return [self._score_with_onnx(s) if self.onnx is not None else self._score_with_torch(s) for s in sentences]
     
-    def compute_rule_confidence(self, text: str) -> float:
-        """Compute rule-based confidence score (0.0-1.0) for hybrid scoring"""
-        score = 0.0
+    def hybrid_score(self, candidate: str) -> float:
+        """
+        Hybrid scoring: PLM score + rule confidence
+        Weights tuned for speed vs accuracy trade-off
+        """
+        # Get rule confidence first (very fast)
+        rule_score = self.compute_rule_confidence(candidate)
         
-        # Valid email format
-        if re.search(r'\b[\w\.-]+@[\w\.-]+\.(com|org|net|co|in)\b', text, re.IGNORECASE):
-            score += 0.3
+        # Always get PLM score (no shortcuts - they cause bad WER)
+        if self.onnx is not None:
+            plm_score = self._score_with_onnx(candidate)
+        else:
+            plm_score = self._score_with_torch(candidate)
         
-        # Valid currency format
-        if re.search(r'₹\s*[0-9,]+', text):
-            score += 0.3
+        # Weighted combination (tuned weights)
+        # PLM weight: 0.7 (primary signal)
+        # Rule weight: 0.3 (fast boosting for well-formed outputs)
+        final_score = 0.7 * plm_score + 0.3 * rule_score
         
-        # Proper capitalization (first letter uppercase)
-        if text and text[0].isupper():
-            score += 0.2
-        
-        # Has punctuation at end
-        if text and text[-1] in '.?!':
-            score += 0.2
-        
-        return min(score, 1.0)
-    
-    def hybrid_score(self, text: str, plm_score: float) -> float:
-        """Combine PLM score with rule-based confidence"""
-        rule_conf = self.compute_rule_confidence(text)
-        # Weight: 70% PLM, 30% rule confidence
-        return 0.7 * plm_score + 0.3 * rule_conf
+        return final_score
 
     def choose_best(self, candidates: List[str]) -> str:
         if len(candidates) == 1:
             return candidates[0]
-        plm_scores = self.score(candidates)
-        # Use hybrid scoring instead of pure PLM
-        hybrid_scores = [self.hybrid_score(cand, plm_scores[i]) for i, cand in enumerate(candidates)]
-        i = int(np.argmax(hybrid_scores))
+        
+        # Early exit: if one candidate has valid email/number and others don't, choose it
+        valid_mask = [self.has_valid_email_or_number(c) for c in candidates]
+        if sum(valid_mask) == 1:
+            return candidates[valid_mask.index(True)]
+        
+        # Use hybrid scoring for better candidate selection
+        scores = [self.hybrid_score(c) for c in candidates]
+        i = int(np.argmax(scores))
         return candidates[i]
